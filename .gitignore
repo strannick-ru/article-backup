@@ -24,3 +24,6 @@ site/resources/
 # OS
 .DS_Store
 Thumbs.db
+
+# LLM local state
+docs/llm/STATE.md
