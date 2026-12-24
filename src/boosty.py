@@ -10,6 +10,7 @@ import requests
 from .config import Config, Source, load_cookie, load_auth_header
 from .database import Database
 from .downloader import BaseDownloader, Post, retry_request
+from .utils import encode_markdown_url
 
 
 class BoostyDownloader(BaseDownloader):
@@ -285,13 +286,13 @@ class BoostyDownloader(BaseDownloader):
             if local:
                 return f"\n![](assets/{local})\n"
             elif url:
-                return f"\n![]({url})\n"
+                return f"\n![]({encode_markdown_url(url)})\n"
 
         elif block_type == "link":
             url = block.get("url", "")
             text = self._parse_text_block(block, paragraph_offset)
             if text and url:
-                return f"[{text}]({url})"
+                return f"[{text}]({encode_markdown_url(url)})"
             # Пустые ссылки (без текста) пропускаем — это часто артефакты редактора
             # Было: elif url: return f"<{url}>"
 
@@ -302,7 +303,7 @@ class BoostyDownloader(BaseDownloader):
             if local:
                 return f"\n🎵 **{title}**: [скачать](assets/{local})\n"
             elif url:
-                return f"\n🎵 **{title}**: [слушать]({url})\n"
+                return f"\n🎵 **{title}**: [слушать]({encode_markdown_url(url)})\n"
 
         elif block_type == "file":
             url = block.get("url", "")
@@ -311,7 +312,7 @@ class BoostyDownloader(BaseDownloader):
             if local:
                 return f"\n📎 [{title}](assets/{local})\n"
             elif url:
-                return f"\n📎 [{title}]({url})\n"
+                return f"\n📎 [{title}]({encode_markdown_url(url)})\n"
 
         elif block_type == "ok_video":
             # Определяем ссылку на видео (приоритет: локальный файл > ok.ru/video > videoembed)
@@ -331,10 +332,11 @@ class BoostyDownloader(BaseDownloader):
             # Определяем превью-картинку
             preview_url = block.get("previewUrl") or block.get("preview") or ""
             local_preview = asset_map.get(preview_url) if preview_url else None
+            encoded_video_link = encode_markdown_url(video_link)
 
             if local_preview:
-                return f"\n[![\U0001f4f9 Видео](assets/{local_preview})]({video_link})\n"
-            return f"\n[\U0001f4f9 Видео]({video_link})\n"
+                return f"\n[![\U0001f4f9 Видео](assets/{local_preview})]({encoded_video_link})\n"
+            return f"\n[\U0001f4f9 Видео]({encoded_video_link})\n"
 
         elif block_type and block_type not in self._warned_unknown_block_types:
             print(f"  [boosty] Пропущен неподдерживаемый тип блока: {block_type}")

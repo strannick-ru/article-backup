@@ -227,7 +227,7 @@ class SponsorNormalizeTests(unittest.TestCase):
         
         HTML: «<em>39 лет ... пишу: </em><a href="..."><em>вы </em><b><em>обязаны</em></b><em> это посмотреть</em></a>»
         Плохо: «_39 лет ... пишу: _[ _вы_ ***обязаны*** _это посмотреть_](...)»
-        Хорошо: «_39 лет ... пишу:_ [_вы **обязаны** это посмотреть_](...)»
+        Хорошо: «_39 лет ... пишу: [вы **обязаны** это посмотреть](...)_»
         """
         post = Post(
             post_id='1',
@@ -245,9 +245,12 @@ class SponsorNormalizeTests(unittest.TestCase):
         self.assertNotIn('****', result)
         # Закрывающий _ не должен иметь пробел перед ним
         self.assertNotIn('пишу: _', result)
-        # Соседние <em> внутри ссылки объединены в один курсив
-        # Ожидаем: [_вы **обязаны** это посмотреть_](url)
-        self.assertIn('[_вы **обязаны** это посмотреть_]', result)
+        # Соседний <em> и <a><em>...</em></a> объединены в единый курсив
+        self.assertIn(
+            '«_39 лет я никогда не писал этих слов в отзыве на кино, а сейчас пишу: '
+            '[вы **обязаны** это посмотреть](https://example.com/article)_».',
+            result,
+        )
         # Не должно быть фрагментированного курсива
         self.assertNotIn('_вы_', result)
         self.assertNotIn('***обязаны***', result)
@@ -518,6 +521,62 @@ class SponsorNormalizeTests(unittest.TestCase):
 
         self.assertIn(r'\- _Как сохранить в себе желание и способность задавать вопросы и интерес к ответам?_', md)
         self.assertNotIn('\n\n- _Как сохранить в себе желание и способность задавать вопросы и интерес к ответам?_', md)
+
+    def test_sponsr_url_with_parens_encoded_in_markdown(self):
+        """Скобки в URL ссылок кодируются в %28/%29, чтобы не ломать Markdown и постобработку."""
+        html = (
+            '<p>см. <a href="https://ru.wikipedia.org/wiki/Кот_(значения)" target="_blank">статью</a></p>'
+        )
+        md = self._convert_full(html)
+
+        self.assertIn('[статью](https://ru.wikipedia.org/wiki/Кот_%28значения%29)', md)
+        self.assertNotIn(r'\(', md)
+        self.assertNotIn(r'\)', md)
+
+    def test_italic_around_links_with_ascii_quotes_merged(self):
+        """Курсив вокруг <a><em> объединяется, а прямые кавычки не получают лишних пробелов."""
+        html = (
+            '<p><em>Этими вопросами я задался после прочтения двух недавних текстов, '
+            'в одном из которых вы предположили, что "</em>'
+            '<a href="https://sponsr.ru/marahovsky/191552/Gomer/#:~:text=миф" target="_blank">'
+            '<em>изначальная форма хранения человеком знаний о мире есть не справочник, но миф</em></a>'
+            '<em>", а в другом то, что в нашей жизни больше сюжетов "</em>'
+            '<a href="https://sponsr.ru/marahovsky/191900/Povelitel/#:~:text=сценарию%20(или%20образом)%2C%20нами" target="_blank">'
+            '<em>Лихих Перипетий</em></a>'
+            '<em>".</em></p>'
+        )
+        md = self._convert_full(html)
+
+        expected = (
+            '_Этими вопросами я задался после прочтения двух недавних текстов, '
+            'в одном из которых вы предположили, что "'
+            '[изначальная форма хранения человеком знаний о мире есть не справочник, но миф]'
+            '(https://sponsr.ru/marahovsky/191552/Gomer/#:~:text=миф)'
+            '", а в другом то, что в нашей жизни больше сюжетов "'
+            '[Лихих Перипетий]'
+            '(https://sponsr.ru/marahovsky/191900/Povelitel/#:~:text=сценарию%20%28или%20образом%29%2C%20нами)'
+            '"._'
+        )
+        self.assertEqual(md.strip(), expected)
+
+    def test_italic_with_two_links_not_corrupted(self):
+        """Курсив, начинающийся и заканчивающийся ссылками, не ломается постпроцессингом."""
+        html = (
+            '<p><a href="https://example.com/1"><em>Раз</em></a>'
+            '<em> и </em>'
+            '<a href="https://example.com/2"><em>два</em></a></p>'
+        )
+        md = self._convert_full(html)
+
+        self.assertEqual(md.strip(), '_[Раз](https://example.com/1) и [два](https://example.com/2)_')
+
+    def test_ascii_quotes_spacing_closing_vs_opening(self):
+        """Прямая кавычка не получает пробел внутрь цитаты, но сохраняет пробел после закрывающей."""
+        html = '<p>Он сказал "<a href="https://example.com/1">привет</a>", а потом "пока"<a href="https://example.com/2">ещё</a></p>'
+        md = self._convert_full(html)
+
+        self.assertIn('"[привет](https://example.com/1)",', md)
+        self.assertIn('"пока" [ещё](https://example.com/2)', md)
 
 
 if __name__ == '__main__':

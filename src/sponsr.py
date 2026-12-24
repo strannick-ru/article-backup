@@ -13,6 +13,7 @@ import html2text
 from .config import Config, Source, load_cookie
 from .database import Database
 from .downloader import BaseDownloader, Post, retry_request
+from .utils import encode_markdown_url
 
 # Паттерны для распознавания embed URL видеохостингов (whitelist).
 # Если iframe src матчит один из паттернов — это встроенное видео.
@@ -341,15 +342,26 @@ class SponsorDownloader(BaseDownloader):
                     # Разворачиваем внутренний тег, оставляя внешний
                     child.unwrap()
         
+        # 1.5. Удаляем пустые и пробельные теги форматирования до слияния <em>,
+        #      чтобы <em> </em> не сливался ложно с соседними курсивными ссылками.
+        for tag in list(soup.find_all(['b', 'strong', 'em', 'i'])):
+            if tag.parent is None:
+                continue
+            text = tag.get_text()
+            if not text:
+                tag.decompose()
+            elif text.isspace():
+                tag.replace_with(text)
+
         # 2. Слияние соседних <em>/<i> тегов внутри одного родителя.
         #    <em>вы</em> <b><em>обязаны</em></b> <em>это</em>
         #    → <em>вы <b>обязаны</b> это</em>
-        #    Это предотвращает фрагментированный курсив после html2text.
+        #    Также объединяет <a><em>...</em></a> с соседними <em>.
         em_tags = {'em', 'i'}
         bold_tags = {'b', 'strong'}
         self._merge_adjacent_em(soup, em_tags, bold_tags)
         
-        # 3. Удаляем пустые теги форматирования и выносим пробелы наружу
+        # 3. Выносим leading/trailing пробелы из тегов форматирования наружу
         for tag in list(soup.find_all(['b', 'strong', 'em', 'i'])):
             if tag.parent is None:
                 continue
@@ -373,10 +385,12 @@ class SponsorDownloader(BaseDownloader):
                     last_text.replace_with(last_text.rstrip())
                     tag.insert_after(NavigableString(trailing))
         
-        # 4. Вынос trailing/leading пробелов из <a> тегов наружу
+        # 4. Вынос trailing пробелов из <a> тегов наружу и кодирование скобок в URL
         for tag in list(soup.find_all('a')):
             if tag.parent is None:
                 continue
+            if tag.has_attr('href'):
+                tag['href'] = encode_markdown_url(tag['href'])
             children = list(tag.children)
             if children:
                 last_child = children[-1]
@@ -384,6 +398,9 @@ class SponsorDownloader(BaseDownloader):
                     trailing = str(last_child)[len(str(last_child).rstrip()):]
                     last_child.replace_with(NavigableString(str(last_child).rstrip()))
                     tag.insert_after(NavigableString(trailing))
+
+        for tag in soup.find_all('img', src=True):
+            tag['src'] = encode_markdown_url(tag['src'])
         
         # 5. Экранирование markdown-символов в текстовых узлах
         #    Чтобы "сырые" _, *, [ ] в тексте не превращались в разметку
@@ -438,8 +455,19 @@ class SponsorDownloader(BaseDownloader):
                             prev_node.extract()
                         tag.insert_before(NavigableString(SPACER))
                     
-                    # Если нет пробела, но нужен (буква/пунктуация)
-                    elif text[-1].isalnum() or text[-1] in '.,:;!?")':
+                    # Если нет пробела, но нужен (буква/пунктуация).
+                    # Прямая кавычка " требует пробела после себя, только если она закрывающая
+                    # (перед ней нет пробела или открывающей скобки/кавычки).
+                    elif (
+                        text[-1].isalnum()
+                        or text[-1] in '.,:;!?)'
+                        or (
+                            text[-1] == '"'
+                            and len(text) >= 2
+                            and not text[-2].isspace()
+                            and text[-2] not in '([«„'
+                        )
+                    ):
                         tag.insert_before(NavigableString(SPACER))
             
             # --- Проверка справа (next_sibling) ---
@@ -456,8 +484,14 @@ class SponsorDownloader(BaseDownloader):
                             next_node.extract()
                         tag.insert_after(NavigableString(SPACER))
                     
-                    # Если нет пробела, но нужен
-                    elif text[0].isalnum() or text[0] in '("':
+                    # Если нет пробела, но нужен.
+                    # Прямая кавычка " требует пробела перед собой, только если она открывающая
+                    # (сразу за ней идёт слово).
+                    elif (
+                        text[0].isalnum()
+                        or text[0] == '('
+                        or (text[0] == '"' and len(text) >= 2 and text[1].isalnum())
+                    ):
                         tag.insert_after(NavigableString(SPACER))
 
     @staticmethod
@@ -512,20 +546,38 @@ class SponsorDownloader(BaseDownloader):
                 return False
             children = list(node.children)
             return len(children) == 1 and is_em(children[0])
+
+        def is_link_wrapped_em(node):
+            """Проверяет, является ли узел <a><em>...</em></a> или <a><b><em>...</em></b></a>."""
+            if not isinstance(node, Tag) or node.name != 'a':
+                return False
+            children = list(node.children)
+            return len(children) == 1 and (is_em(children[0]) or is_bold_wrapped_em(children[0]))
+
+        def is_run_member(node):
+            return is_em(node) or is_bold_wrapped_em(node) or is_link_wrapped_em(node)
+
+        def unwrap_link_em(link_node):
+            child = list(link_node.children)[0]
+            if is_em(child):
+                child.unwrap()
+            elif is_bold_wrapped_em(child):
+                list(child.children)[0].unwrap()
         
         def is_whitespace(node):
             """Проверяет, является ли узел пробельным текстом."""
             return isinstance(node, NavigableString) and node.strip() == ''
         
-        # Обходим все элементы, которые могут содержать em-последовательности
-        # Нельзя итерировать напрямую, т.к. дерево мутирует — собираем список родителей
+        # Собираем родителей <em> (и их родителей, т.к. <a><em> сидит внутри <p>)
         parents = set()
         for em in soup.find_all(list(em_tags)):
-            if em.parent is not None:
-                parents.add(id(em.parent))
+            parent = em.parent
+            while parent is not None and isinstance(parent, Tag):
+                parents.add(id(parent))
+                parent = parent.parent
         
-        # Для каждого родителя проверяем его children
-        for parent in list(soup.descendants):
+        # Обходим снизу вверх: сначала сливаются <em> внутри <a>, затем <a><em> с соседними <em> в <p>
+        for parent in reversed(list(soup.descendants)):
             if not isinstance(parent, Tag) or id(parent) not in parents:
                 continue
             
@@ -533,24 +585,23 @@ class SponsorDownloader(BaseDownloader):
             children = list(parent.children)
             i = 0
             while i < len(children):
-                # Ищем начало run: первый <em>
-                if not is_em(children[i]):
+                # Начало run: <em> или <a><em>...</em></a>
+                if not (is_em(children[i]) or is_link_wrapped_em(children[i])):
                     i += 1
                     continue
                 
-                # Собираем run: <em>, whitespace, <b><em>...</em></b>, <em>, ...
-                run_start = i
+                # Собираем run: <em>, whitespace, <b><em>...</em></b>, <a><em>...</em></a>, ...
                 run_nodes = [children[i]]
                 j = i + 1
                 while j < len(children):
                     node = children[j]
-                    if is_em(node) or is_bold_wrapped_em(node):
+                    if is_run_member(node):
                         run_nodes.append(node)
                         j += 1
                     elif is_whitespace(node):
-                        # Пробел между em-элементами — добавляем в run
-                        # но только если за ним следует ещё em/bold-em
-                        if j + 1 < len(children) and (is_em(children[j + 1]) or is_bold_wrapped_em(children[j + 1])):
+                        # Пробел между em-элементами — добавляем в run,
+                        # только если за ним следует ещё em/bold-em/link-em
+                        if j + 1 < len(children) and is_run_member(children[j + 1]):
                             run_nodes.append(node)
                             j += 1
                         else:
@@ -559,38 +610,43 @@ class SponsorDownloader(BaseDownloader):
                         break
                 
                 # Нужно минимум 2 em-элемента (не считая whitespace) для слияния
-                em_count = sum(1 for n in run_nodes if is_em(n) or is_bold_wrapped_em(n))
+                em_count = sum(1 for n in run_nodes if is_run_member(n))
                 if em_count < 2:
                     i = j
                     continue
                 
                 # Объединяем run в один <em>
-                # Берём первый <em> как базу, переносим в него содержимое остальных
-                first_em = run_nodes[0]
+                if is_em(run_nodes[0]):
+                    first_em = run_nodes[0]
+                    rest = run_nodes[1:]
+                else:
+                    # Run начинается с <a><em>...</em></a> — создаём внешний <em>
+                    first_em = soup.new_tag('em')
+                    run_nodes[0].insert_before(first_em)
+                    rest = run_nodes
                 
-                for node in run_nodes[1:]:
+                for node in rest:
                     if is_whitespace(node):
-                        # Пробел → переносим внутрь first_em
                         ws = NavigableString(str(node))
                         node.extract()
                         first_em.append(ws)
                     elif is_em(node):
-                        # <em>текст</em> → переносим содержимое в first_em
                         for child in list(node.children):
                             child.extract()
                             first_em.append(child)
                         node.extract()
                     elif is_bold_wrapped_em(node):
-                        # <b><em>текст</em></b> → <b>текст</b>, переносим в first_em
                         inner_em = list(node.children)[0]
-                        inner_em.unwrap()  # убираем <em>, оставляя содержимое в <b>
+                        inner_em.unwrap()
+                        node.extract()
+                        first_em.append(node)
+                    elif is_link_wrapped_em(node):
+                        unwrap_link_em(node)
                         node.extract()
                         first_em.append(node)
                 
                 # Пересобираем children, т.к. дерево изменилось
                 children = list(parent.children)
-                # Не инкрементируем i — начинаем с того же места
-                # (first_em остался, но children пересобрались)
                 i = children.index(first_em) + 1 if first_em in children else j
 
     @staticmethod
@@ -675,11 +731,11 @@ class SponsorDownloader(BaseDownloader):
         
         # Перемещаем форматирование внутрь ссылок
         # [** _текст_**](url) → [***текст***](url)
-        markdown = re.sub(r'\[(\*{2,3})\s*(.+?)\s*(\*{2,3})\]\((.+?)\)', r'[\1\2\3](\4)', markdown)
+        markdown = re.sub(r'\[(\*{2,3})\s*(.+?)\s*(\*{2,3})\]\(([^)\s]+?)\)', r'[\1\2\3](\4)', markdown)
         # ***[текст](url)*** → [***текст***](url)
-        markdown = re.sub(r'(\*{2,3})\[(.+?)\]\((.+?)\)\1', r'[\1\2\1](\3)', markdown)
+        markdown = re.sub(r'(\*{2,3})\[((?:\\.|[^\[\]])+?)\]\(([^)\s]+?)\)\1', r'[\1\2\1](\3)', markdown)
         # _[текст](url)_ → [_текст_](url)
-        markdown = re.sub(r'_\[(.+?)\]\((.+?)\)_', r'[_\1_](\2)', markdown)
+        markdown = re.sub(r'_\[((?:\\.|[^\[\]])+?)\]\(([^)\s]+?)\)_', r'[_\1_](\2)', markdown)
 
         # Убираем лишние пробелы, добавленные html2text рядом с Unicode-кавычками
         # Открывающие: « „ " '

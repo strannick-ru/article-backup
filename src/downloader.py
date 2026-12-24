@@ -23,7 +23,7 @@ from .utils import (
     should_download_asset,
     get_extension_from_content_type,
     transliterate,
-    extract_internal_links,
+    replace_internal_links,
 )
 
 
@@ -452,14 +452,7 @@ class BaseDownloader(ABC):
                 continue
 
             original_body = body
-
-            for full_url, platform, author, post_id in extract_internal_links(body):
-                if platform != self.PLATFORM:
-                    continue
-                if author != self.source.author:
-                    continue
-                if post_id in id_to_slug:
-                    body = body.replace(full_url, f"../{id_to_slug[post_id]}/")
+            body = replace_internal_links(body, self.PLATFORM, self.source.author, id_to_slug)
 
             if body != original_body:
                 new_content = f"---{frontmatter}---{body}"

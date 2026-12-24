@@ -25,13 +25,26 @@ CONTENT_TYPE_MAP = {
     'document': ['application/pdf'],
 }
 
+# Хвост URL в Markdown: поддерживает экранированные \( \) и сбалансированные (...) скобки
+_URL_TAIL = r'(?:\\[^\s]|\((?:\\[^\s]|[^\s()\]"\'<>\\])*\)|[^\s()\]"\'<>\\])*'
+
 # Паттерны для внутренних ссылок
 SPONSR_LINK_PATTERN = re.compile(
-    r'https?://sponsr\.ru/(?P<author>[^/]+)/(?P<post_id>\d+)(?:/[^\s\)\]"\'<>]*)?'
+    rf'https?://sponsr\.ru/(?P<author>[^/]+)/(?P<post_id>\d+)(?:/{_URL_TAIL})?'
 )
 BOOSTY_LINK_PATTERN = re.compile(
-    r'https?://boosty\.to/(?P<author>[^/]+)/posts/(?P<post_id>[a-f0-9-]+)(?:[^\s\)\]"\'<>]*)?'
+    rf'https?://boosty\.to/(?P<author>[^/]+)/posts/(?P<post_id>[a-f0-9-]+)(?:{_URL_TAIL})?'
 )
+
+_INTERNAL_LINK_PATTERNS = {
+    'sponsr': SPONSR_LINK_PATTERN,
+    'boosty': BOOSTY_LINK_PATTERN,
+}
+
+
+def encode_markdown_url(url: str) -> str:
+    """Кодирует скобки в URL, чтобы не ломать Markdown-ссылки [text](url)."""
+    return url.replace('(', '%28').replace(')', '%29')
 
 
 def transliterate(text: str) -> str:
@@ -162,3 +175,24 @@ def extract_internal_links(content: str) -> list[tuple[str, str, str, str]]:
         links.append((match.group(0), 'boosty', match.group('author'), match.group('post_id')))
 
     return links
+
+
+def replace_internal_links(
+    content: str,
+    platform: str,
+    author: str,
+    id_to_slug: dict[str, str],
+) -> str:
+    """Однопроходно заменяет внутренние ссылки автора на относительные пути."""
+    pattern = _INTERNAL_LINK_PATTERNS.get(platform)
+    if not pattern or not id_to_slug:
+        return content
+
+    def _replace(match: re.Match) -> str:
+        if match.group('author') == author:
+            slug = id_to_slug.get(match.group('post_id'))
+            if slug:
+                return f"../{slug}/"
+        return match.group(0)
+
+    return pattern.sub(_replace, content)
